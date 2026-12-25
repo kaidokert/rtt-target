@@ -137,8 +137,9 @@ macro_rules! rtt_init_wrappers {
 /// does not provide an API to initialize pre-allocated channels from Rust.
 ///
 /// This macro should be called once within a function, preferably close to the start of your entry
-/// point. The macro must only be called once - if it's called twice in the same program a duplicate
-/// symbol error will occur.
+/// point. Multiple expansions in a binary cause a duplicate symbol error.
+/// Calling the same expansion twice panics. Use [`rtt_init_try!`](crate::rtt_init_try)
+/// to handle repeated calls without panicking.
 ///
 /// At compile time the macro will statically reserve space for the RTT control block and the
 /// channel buffers. At runtime the macro fills in the structures and prepares them for use.
@@ -150,7 +151,7 @@ macro_rules! rtt_init_wrappers {
 /// normal full initialization. This is useful when consecutive firmware stages intentionally share
 /// the same RTT memory and must not desynchronize from an already attached host.
 ///
-/// The macro returns a generate struct that contains the channels. The struct for the example above
+/// The macro returns a generated struct that contains the channels. The struct for the example above
 /// would look as follows:
 ///
 /// ```
@@ -174,6 +175,36 @@ macro_rules! rtt_init_wrappers {
 /// [systemview_target]: https://docs.rs/systemview-target/
 #[macro_export]
 macro_rules! rtt_init {
+    ($($args:tt)*) => {{
+        match $crate::rtt_init_try! { $($args)* } {
+            ::core::result::Result::Ok(channels) => channels,
+            ::core::result::Result::Err(_) => panic!("rtt_init! must not be called multiple times"),
+        }
+    }};
+}
+
+/// Failure to acquire the RTT control block.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RttInitError {
+    /// This firmware instance already claimed the control block.
+    AlreadyInitialized,
+}
+
+/// Fallible version of [`rtt_init!`] with the same channel configuration.
+///
+/// Returns `Ok(channels)` on the first call. Calling the same expansion again
+/// returns [`RttInitError::AlreadyInitialized`] without touching the channels.
+/// Use one expansion per binary. The `reuse_if_initialized` option applies to
+/// memory left by a previous firmware stage, independently of this check.
+///
+/// ```no_run
+/// fn initialize() -> Result<rtt_target::UpChannel, rtt_target::RttInitError> {
+///     let channels = rtt_target::rtt_init_try! { up: { 0: { size: 1024 } } }?;
+///     Ok(channels.up.0)
+/// }
+/// ```
+#[macro_export]
+macro_rules! rtt_init_try {
     {
         $(up: { $($up:tt)* } )?
         $(down: { $($down:tt)* } )?
@@ -204,55 +235,52 @@ macro_rules! rtt_init {
         #[export_name = "rtt_init_must_not_be_called_multiple_times"]
         fn rtt_init_must_not_be_called_multiple_times() { }
 
-        use ::rtt_target::export::critical_section;
+        use $crate::export::critical_section;
 
         static INITIALIZED: critical_section::Mutex<Cell<bool>> = critical_section::Mutex::new(Cell::new(false));
-        critical_section::with(|cs| {
-            if INITIALIZED.borrow(cs).get() {
-                panic!("rtt_init! must not be called multiple times");
-            }
-            INITIALIZED.borrow(cs).set(true);
-        });
+        if critical_section::with(|cs| INITIALIZED.borrow(cs).replace(true)) {
+            ::core::result::Result::Err($crate::RttInitError::AlreadyInitialized)
+        } else {
+            ::core::result::Result::Ok(unsafe {
+                let cb_ptr = CONTROL_BLOCK.as_mut_ptr();
+                let reuse_if_initialized = false $(|| $reuse_if_initialized)?;
 
-        unsafe {
-            let cb_ptr = CONTROL_BLOCK.as_mut_ptr();
-            let reuse_if_initialized = false $(|| $reuse_if_initialized)?;
+                let should_reuse = if reuse_if_initialized {
+                    let cb = &mut *cb_ptr;
 
-            let should_reuse = if reuse_if_initialized {
+                    cb.header.is_valid(cb.up_channels.len(), cb.down_channels.len())
+                        $(&& $crate::rtt_init_channels_are_reusable!(cb.up_channels; $($up)*))?
+                        $(&& $crate::rtt_init_channels_are_reusable!(cb.down_channels; $($down)*))?
+                } else {
+                    false
+                };
+
+                if !should_reuse {
+                    ptr::write_bytes(cb_ptr, 0, 1);
+
+                    let cb = &mut *cb_ptr;
+
+                    $( $crate::rtt_init_channels!(cb.up_channels; $($up)*); )?
+                    $( $crate::rtt_init_channels!(cb.down_channels; $($down)*); )?
+
+                    // The header is initialized last to make it less likely an unfinished control block is
+                    // detected by the host.
+
+                    cb.header.init(cb.up_channels.len(), cb.down_channels.len());
+                }
+
                 let cb = &mut *cb_ptr;
 
-                cb.header.is_valid(cb.up_channels.len(), cb.down_channels.len())
-                    $(&& $crate::rtt_init_channels_are_reusable!(cb.up_channels; $($up)*))?
-                    $(&& $crate::rtt_init_channels_are_reusable!(cb.down_channels; $($down)*))?
-            } else {
-                false
-            };
+                pub struct Channels {
+                    $( pub up: $crate::rtt_init_repeat!({ UpChannel, } {}; $($up)*), )?
+                    $( pub down: $crate::rtt_init_repeat!({ DownChannel, } {}; $($down)*), )?
+                }
 
-            if !should_reuse {
-                ptr::write_bytes(cb_ptr, 0, 1);
-
-                let cb = &mut *cb_ptr;
-
-                $( $crate::rtt_init_channels!(cb.up_channels; $($up)*); )?
-                $( $crate::rtt_init_channels!(cb.down_channels; $($down)*); )?
-
-                // The header is initialized last to make it less likely an unfinished control block is
-                // detected by the host.
-
-                cb.header.init(cb.up_channels.len(), cb.down_channels.len());
-            }
-
-            let cb = &mut *cb_ptr;
-
-            pub struct Channels {
-                $( pub up: $crate::rtt_init_repeat!({ UpChannel, } {}; $($up)*), )?
-                $( pub down: $crate::rtt_init_repeat!({ DownChannel, } {}; $($down)*), )?
-            }
-
-            Channels {
-                $( up: $crate::rtt_init_wrappers!(cb.up_channels; UpChannel::new; {}; $($up)*), )?
-                $( down: $crate::rtt_init_wrappers!(cb.down_channels; DownChannel::new; {}; $($down)*), )?
-            }
+                Channels {
+                    $( up: $crate::rtt_init_wrappers!(cb.up_channels; UpChannel::new; {}; $($up)*), )?
+                    $( down: $crate::rtt_init_wrappers!(cb.down_channels; DownChannel::new; {}; $($down)*), )?
+                }
+            })
         }
     }};
 }
