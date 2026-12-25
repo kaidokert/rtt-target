@@ -26,3 +26,6 @@ once_cell = { version = "1.21.3" , features = ["critical-section"], default-feat
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
+
+[dev-dependencies]
+critical-section = { version = "1.2.0", features = ["std"] }

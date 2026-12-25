@@ -8,23 +8,47 @@ static PRINT_TERMINAL: Mutex<RefCell<Option<TerminalChannel>>> = Mutex::new(RefC
 
 /// Sets the channel to use for [`rprint`], [`rprintln`], [`debug_rprint`] and [`debug_rprintln`].
 ///
+/// # Panics
+///
+/// Panics if called while the terminal is borrowed. Use [`try_set_print_channel`]
+/// to recover the channel in that case.
+///
 /// [`rprint`]: crate::rprint
 /// [`rprintln`]: crate::rprintln
 /// [`debug_rprint`]: crate::debug_rprint
 /// [`debug_rprintln`]: crate::debug_rprintln
 pub fn set_print_channel(channel: UpChannel) {
+    if try_set_print_channel(channel).is_err() {
+        panic!("RTT print channel is in use");
+    }
+}
+
+/// Sets the print channel, returning the supplied channel unchanged if the
+/// terminal is currently borrowed. The caller can retry after the borrow ends.
+pub fn try_set_print_channel(channel: UpChannel) -> Result<(), UpChannel> {
     critical_section::with(|cs| {
-        *PRINT_TERMINAL.borrow_ref_mut(cs) = Some(TerminalChannel::new(UpChannel(channel.0)))
-    });
+        let Ok(mut terminal) = PRINT_TERMINAL.borrow(cs).try_borrow_mut() else {
+            return Err(channel);
+        };
+        *terminal = Some(TerminalChannel::new(channel));
+        Ok(())
+    })
 }
 
 /// Allows accessing the currently set print channel.
+///
+/// The callback is skipped if no channel is installed or another callback
+/// already holds the terminal. In particular, logging from inside a formatter
+/// drops the nested message and leaves the outer write undisturbed.
 pub fn with_terminal_channel<F: Fn(&mut TerminalChannel)>(f: F) {
     critical_section::with(|cs| {
-        if let Some(term) = &mut *PRINT_TERMINAL.borrow_ref_mut(cs) {
+        let Ok(mut terminal) = PRINT_TERMINAL.borrow(cs).try_borrow_mut() else {
+            return;
+        };
+        if let Some(term) = terminal.as_mut() {
             f(term)
         }
-    });
+    })
 }
 
 /// Public due to access from macro.
