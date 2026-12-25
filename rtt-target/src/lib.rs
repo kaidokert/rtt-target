@@ -177,6 +177,7 @@ pub mod rtt;
 mod init;
 mod print;
 
+pub use init::RttInitError;
 pub use print::*;
 
 #[cfg(feature = "defmt")]
