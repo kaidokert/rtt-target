@@ -13,7 +13,7 @@ authors = [
 repository = "https://github.com/probe-rs/rtt-target"
 
 [dependencies]
-rtt-target = {version = "0.6.0", path = "../rtt-target" }
+rtt-target = {version = "0.6.3-alpha.1", path = "../rtt-target" }
 critical-section = "1.2.0"
 portable-atomic = { version = "1.13.1", default-features = false }
 
